@@ -65,6 +65,18 @@ FILLER_HOLD_SLOTS = 30
 SLIPPAGE_BPS = 1500
 RECENT_TAPE = 40
 
+# Second-pass refinements after the first local protocol test:
+# demand a minimum trade velocity so slow, stale curves that only
+# look strong on lifetime totals are skipped, scale the stake by
+# buyer breadth instead of using one flat size, and stop opening
+# selective positions if the paper equity estimate has already
+# drawn down materially -- protecting a small positive result
+# matters more than forcing late trades in a 6h window.
+MIN_VELOCITY = 0.55        # trades per 100 slots since first seen
+EQUITY_FLOOR_SOL = 9.25    # of the 10 SOL starting paper balance
+BREADTH_BONUS_BUYERS = 55  # buyers at/above which size steps up
+BREADTH_BONUS = 1.35
+
 
 class Coin:
     __slots__ = (
@@ -146,7 +158,11 @@ class Coin:
             return None
         if buys / max(buys + sells, 1) < MIN_RECENT_BUY_SHARE:
             return None
-        return (len(self.buyers), self.real_sol, rise)
+        age_slots = max(slot - self.born_slot, 1)
+        velocity = self.trades * 100.0 / age_slots
+        if velocity < MIN_VELOCITY:
+            return None
+        return (len(self.buyers), self.real_sol, rise, velocity)
 
     def filler_rank(self, relaxed):
         """Sort key for filler candidates, or None if not liquid."""
@@ -274,16 +290,39 @@ class Bot:
             "max_slippage_bps": SLIPPAGE_BPS,
         }
 
-    def entry_orders(self, batch, held_mints, cash, room_orders, touched):
+    def equity_estimate_sol(self, positions, cash):
+        """Cash plus held positions marked at their curve price.
+
+        Token amounts are raw units and curve price is lamports per
+        raw unit in this protocol, so the product is lamports.
+        Positions whose coin has not printed since the fill are
+        marked at entry cost instead of being valued at zero.
+        """
+        total = cash
+        for position in positions:
+            mint = position["mint"]
+            tokens = int(position["token_amount"])
+            coin = self.coins.get(mint)
+            state = self.held.get(mint)
+            if coin is not None and coin.price:
+                total += int(tokens * coin.price)
+            elif state is not None and state["entry"]:
+                total += int(tokens * state["entry"])
+        return total / LAMPORTS
+
+    def entry_orders(self, batch, held_mints, cash, room_orders, touched,
+                     positions=()):
         orders = []
         slot = batch["slot"]
         room = self.max_open - len(held_mints)
         if room <= 0 or room_orders <= 0:
             return orders
+        equity_sol = self.equity_estimate_sol(positions, cash)
+        selective_open = equity_sol >= EQUITY_FLOOR_SOL
 
         # Selective breakouts, only on coins that traded this batch:
         # a breakout is a moment, not a stale qualifier.
-        if self.main_buys < MAX_MAIN_BUYS:
+        if selective_open and self.main_buys < MAX_MAIN_BUYS:
             ranked = []
             for mint in touched:
                 if mint in held_mints or mint in self.pending:
@@ -299,7 +338,10 @@ class Bot:
             for _score, mint, coin in ranked:
                 if room <= 0 or len(orders) >= room_orders:
                     break
-                stake_sol = min(STAKE_SOL,
+                base_stake = STAKE_SOL
+                if len(coin.buyers) >= BREADTH_BONUS_BUYERS:
+                    base_stake = STAKE_SOL * BREADTH_BONUS
+                stake_sol = min(base_stake,
                                 RESERVE_FRACTION * coin.real_sol)
                 stake = int(stake_sol * LAMPORTS)
                 if stake < MIN_STAKE_SOL * LAMPORTS or stake > cash:
@@ -348,7 +390,7 @@ class Bot:
         orders = self.exit_orders(batch, positions)
         orders += self.entry_orders(
             batch, held_mints, cash, self.max_orders - len(orders),
-            touched)
+            touched, positions)
         return {"type": "reply", "seq": batch["seq"],
                 "orders": orders[: self.max_orders]}
 
